@@ -3696,8 +3696,7 @@ DPRINT_REGRAS_PILHAS = dict(zip("ABCDEFGHIJKLMNOPQRST", (
 )))
 
 DPRINT_ETAPAS_PRODUCAO = {'CAPA': 'Capa', 'MIOLO': 'Miolo'}
-DPRINT_CORES_ALERTA = {'amarelo': ('#FCEAA8', '#543B00'), 'laranja': ('#FFD3AC', '#602C09'),
-                      'vermelho': ('#FFD0D2', '#751923')}
+DPRINT_CORES_ALERTA = {'amarelo': '#C69124', 'laranja': '#D36D38', 'vermelho': '#D65353'}
 DPRINT_CLIENTES_PRODUCAO = ('UICLAP', 'ATENEUM', 'INTERSABERES', 'BOOKWIRE')
 DPRINT_SEM_CLIENTE_PRODUCAO = 'Sem cliente'
 DPRINT_SITUACOES_LOTE = ('Pendente', 'Em produção', 'Aguardando impressão', 'Imprimindo', 'Com pendências', 'Finalizado')
@@ -3710,10 +3709,17 @@ DPRINT_PASTA_AUTOMATICA_PRODUCAO = 'Automática'
 DPRINT_MOTIVOS_REALOCACAO = ('Máquina quebrada', 'Trocar de máquina')
 DPRINT_MOTIVO_PERDA = 'Perda'
 DPRINT_LIBERACAO_POR_PERDA = 2
+DPRINT_ORIGEM_ITEM_PRODUCAO = re.compile(r'^\((\d+)\)\s*-\s*(capa|miolo)\s*-\s*(\d+(?:v\d+)?)\s*-', re.I)
 DPRINT_TXT_PRONTO = {'lpr', 'salvo', 'impresso'}
 DPRINT_TXT_ENVIADO = {'lpr', 'impresso'}
 DPRINT_CORES_MOVIMENTO = {'enviado': '#20A46B', 'impresso': '#3B82CE'}
 DPRINT_ROTULOS_MOVIMENTO = {'enviado': 'Enviado', 'impresso': 'Impresso'}
+DPRINT_ETAPAS_PROGRESSO_LOTE = (
+    ('Envio capa', 'CAPA', 'pilhas_enviadas', DPRINT_CORES_MOVIMENTO['enviado']),
+    ('Envio miolo', 'MIOLO', 'pilhas_enviadas', '#C27C14'),
+    ('Capa impressa', 'CAPA', 'impressas', DPRINT_CORES_MOVIMENTO['impresso']),
+    ('Miolo impresso', 'MIOLO', 'impressas', '#8861D2'),
+)
 DPRINT_ORIGENS_MOVIMENTO = {'lpr': 'Aceite LPR', 'conferido': 'Envio conferido', 'administrativo': 'Registro administrativo',
                             'registro': 'Registro anterior', 'confirmacao': 'Impressão confirmada'}
 DPRINT_TXT_ESTADOS = {
@@ -3748,11 +3754,20 @@ def gprint_pilhas_em_realocacao(painel, etapa):
             for p in json.loads(r['envio_anterior'])}
 
 
+def gprint_trava_txts_producao(dados, pedido=None):
+    if pedido:
+        return 'aguardando liberação de refação' if pedido == 'perda' else 'aguardando liberação de reenvio'
+    if dados['impressa']:
+        return 'impressa'
+    return 'enviada' if dados['enviada'] else ''
+
+
 def gprint_progresso_lote(registro):
-    total = 2 * registro['pilhas']
-    etapas = registro['etapas'].values()
-    return {tipo: sum(e[campo] for e in etapas) / total if total else 0
-            for tipo, campo in (('enviado', 'pilhas_enviadas'), ('impresso', 'impressas'))}
+    total = registro['pilhas']
+    etapas = registro.get('progresso_etapas', registro['etapas'])
+    fases = {rotulo: etapas[etapa][campo] / total if total else 0
+             for rotulo, etapa, campo, _ in DPRINT_ETAPAS_PROGRESSO_LOTE}
+    return fases, sum(fases.values()) / len(fases)
 
 
 def gprint_rota_producao(pilha, etapa, dados, rota_outra, preferida=DPRINT_PASTA_AUTOMATICA_PRODUCAO):
@@ -3785,6 +3800,32 @@ def gprint_chave_txt_producao(arquivo):
                  for p in re.split(r'(\d+)', arquivo))
 
 
+def gprint_modo_miolo(codigo, quantidade):
+    if codigo in ('1', '4'):
+        return 'corta_empilha_rotacionado' if quantidade < 10 else 'dois_na_folha'
+    return {'2': 'grampo', '3': 'um_na_folha', '5': 'um_na_folha_atexco',
+            '6': 'dois_na_folha_rotacionado'}.get(codigo, 'Corta_empilha')
+
+
+def gprint_contagem_impressao_producao(arquivos, etapa):
+    """Conta itens distintos, exemplares e tiragens previstas a partir dos TXT já validados."""
+    itens = set()
+    livros = impressoes = 0
+    for arquivo in arquivos:
+        for linha in arquivo['texto'].splitlines():
+            if not linha.strip() or linha.lstrip().startswith('#'):
+                continue
+            campos = [campo.strip() for campo in linha.split('|')]
+            origem = DPRINT_ORIGEM_ITEM_PRODUCAO.match(campos[1])
+            quantidade = int(campos[2])
+            itens.add((int(origem[1]), origem[3].upper()))
+            livros += quantidade
+            duplicado = etapa == 'MIOLO' and gprint_modo_miolo(campos[9], quantidade) in (
+                'dois_na_folha', 'dois_na_folha_rotacionado')
+            impressoes += (quantidade + 1) // 2 if duplicado else quantidade
+    return {'itens': len(itens), 'livros': livros, 'impressoes': impressoes}
+
+
 def gprint_ler_txt_producao(caminho, op, etapa, pilha):
     """Conta exemplares por item e livro sem usar os totais escritos no nome do TXT."""
     with caminho.open('rb') as arquivo:
@@ -3803,7 +3844,7 @@ def gprint_ler_txt_producao(caminho, op, etapa, pilha):
         campos = [campo.strip() for campo in linha.split('|')]
         if len(campos) < 14 or campos[3].upper() != etapa or not all(campos[i] for i in (0, 1, 11, 12)):
             raise ValueError(f'Linha {numero}: formato de TXT de {etapa.lower()} inválido.')
-        origem = re.match(r'^\((\d+)\)\s*-\s*(capa|miolo)\s*-\s*(\d+(?:v\d+)?)\s*-', campos[1], re.I)
+        origem = DPRINT_ORIGEM_ITEM_PRODUCAO.match(campos[1])
         lote = re.search(r'\bLOTE[_ ]+(\d+)\b', campos[1].replace('_', ' '), re.I)
         pilha_linha = re.search(r'(?:^|[_ -])PILHA[_ -]([A-T])(?:[_ -]|$)', campos[13], re.I)
         if (not origem or origem[2].upper() != etapa or not lote or int(lote[1]) != int(op)
@@ -4323,19 +4364,33 @@ class DPrintRepositorioProducao:
                 for linha in con.execute(consulta):
                     por_lote.setdefault(linha['lote'], []).append(linha)
                 agrupadas.append(por_lote)
-            pedidos = {(r['lote'], r['tipo']): r['total'] for r in con.execute("""SELECT lote,tipo,COUNT(*) AS total
-                FROM producao_realocacoes WHERE estado='pendente' GROUP BY lote,tipo""")}
+            pedidos = {}
+            pilhas_realocadas = {}
+            for pedido in con.execute("""SELECT lote,tipo,etapa,envio_anterior FROM producao_realocacoes
+                                       WHERE estado='pendente'"""):
+                chave = pedido['lote'], pedido['tipo']
+                pedidos[chave] = pedidos.get(chave, 0) + 1
+                if pedido['tipo'] == 'realocacao':
+                    chave_etapa = pedido['lote'], pedido['etapa']
+                    pilhas_realocadas.setdefault(chave_etapa, set()).update(json.loads(pedido['envio_anterior']))
         resultado = []
         agora = datetime.now()
         for r in registros:
             lote = r['lote']
             painel = self._montar_painel(json.loads(r['plano']), *(g.get(lote, ()) for g in agrupadas))
+            progresso_etapas = painel['resumo_etapas'].copy()
+            for etapa in DPRINT_ETAPAS_PRODUCAO:
+                suspensas = pilhas_realocadas.get((lote, etapa))
+                if suspensas:
+                    progresso_etapas[etapa] = self._resumo_etapa([
+                        dados['etapas'][etapa] for pilha, dados in painel['pilhas'].items() if pilha not in suspensas])
             alerta = (('', 'Finalizado') if painel['situacao'] == 'Finalizado' else
                       gprint_alerta_producao(r['entrada'], painel['resumo_etapas'], agora))
             resultado.append(dict(lote=lote, nome=r['nome'], cliente=r['cliente'], data=r['data'],
                                   op=r['op'] or gprint_op_pasta_producao(r['nome']), entrada=r['entrada'], alerta=alerta,
                                   pilhas=len(painel['pilhas']), prioridade=r['prioridade'], unidades=painel['unidades'],
                                   totais=painel['totais'], situacao=painel['situacao'], etapas=painel['resumo_etapas'],
+                                  progresso_etapas=progresso_etapas,
                                   em_processo=painel['em_processo'], impressos=painel['impressos'],
                                   realocacoes_pendentes=pedidos.get((lote, 'realocacao'), 0),
                                   perdas_pendentes=pedidos.get((lote, 'perda'), 0)))
@@ -4814,9 +4869,43 @@ class DPrintRepositorioProducao:
 
     def detalhes(self, lote, etapa, rotas):
         with self._conectar() as con:
-            return [(pilha, rota, [{k: v for k, v in a.items() if k != 'texto'}
-                                   for a in self._arquivos(con, lote, pilha, etapa, rota)])
-                    for pilha, rota in rotas if rota]
+            painel = self._painel(con, lote)
+            pedidos = gprint_pilhas_em_realocacao(painel, etapa)
+            detalhes = []
+            for pilha, rota in rotas:
+                dados = painel['pilhas'][pilha]['etapas'][etapa]
+                if not rota or gprint_trava_txts_producao(dados, pedidos.get(pilha)):
+                    continue
+                if dados['rota'] and rota != dados['rota']:
+                    continue
+                arquivos = []
+                for pos, arquivo in enumerate(self._arquivos(con, lote, pilha, etapa, rota), 1):
+                    if dados['execucoes'].get(pos, {}).get('estado') in DPRINT_TXT_ENVIADO:
+                        continue
+                    arquivos.append(dict({k: v for k, v in arquivo.items() if k != 'texto'}, pos=pos))
+                detalhes.append((pilha, rota, arquivos))
+            return detalhes
+
+    def conferencia_impressao(self, lote, pilha, etapas, preferidas, *, pos=None):
+        with self._conectar() as con:
+            dados_pilha = self._painel(con, lote)['pilhas'][pilha]['etapas']
+            resultados = {}
+            for etapa in etapas:
+                dados = dados_pilha[etapa]
+                outra = 'CAPA' if etapa == 'MIOLO' else 'MIOLO'
+                rota_outra = dados_pilha[outra]['rota']
+                rota = gprint_rota_producao(pilha, etapa, dados, rota_outra, preferidas.get(
+                    etapa, DPRINT_PASTA_AUTOMATICA_PRODUCAO))
+                fonte = dados['fontes'].get(rota)
+                if not fonte or fonte['erro']:
+                    rota = gprint_rota_producao(pilha, etapa, dados, rota_outra)
+                    fonte = dados['fontes'].get(rota)
+                arquivos = self._arquivos(con, lote, pilha, etapa, rota) if fonte and not fonte['erro'] else []
+                if pos is not None:
+                    arquivos = arquivos[pos-1:pos] if pos > 0 else []
+                if arquivos:
+                    resultados[etapa] = dict(gprint_contagem_impressao_producao(arquivos, etapa), revisao=dados['revisao'])
+            return resultados
 
     def _selecionar(self, con, lote, etapa, selecao, painel):
         selecionados = []
@@ -4825,6 +4914,8 @@ class DPrintRepositorioProducao:
             if pilha in em_realocacao:
                 raise ValueError(f'Pilha {pilha}: a realocação aguarda liberação administrativa.')
             dados = painel['pilhas'][pilha]['etapas'][etapa]
+            if gprint_trava_txts_producao(dados):
+                raise ValueError(f'Pilha {pilha}: a etapa já tem andamento. Atualize os detalhes.')
             if dados['rota'] and rota != dados['rota']:
                 raise ValueError(f'A pilha {pilha} usa os TXT da pasta {dados["rota"]} nesta etapa.')
             fonte = dados['fontes'].get(rota)
@@ -5042,14 +5133,20 @@ class DPrintRepositorioProducao:
                 WHERE execucao=? AND pilha=? AND pos=? AND estado='em_execucao' AND aceitos=0""",
                         (data, execucao, pilha, pos))
 
-    def confirmar_impresso(self, lote, pilhas, etapas, operador, *, conta=None):
+    def confirmar_impresso(self, lote, pilhas, etapas, operador, *, conta=None, revisoes=None):
         agora = datetime.now().isoformat(timespec='seconds')
         with self._conectar(escrita=True) as con:
             painel = self._painel(con, lote)
-            for pilha in pilhas:
-                for etapa in etapas:
-                    self._confirmar_pilha_impressa(con, (lote, pilha, etapa), painel['pilhas'][pilha]['etapas'][etapa],
-                                                   operador, agora)
+            for etapa in etapas:
+                pedidos = gprint_pilhas_em_realocacao(painel, etapa)
+                for pilha in pilhas:
+                    if pilha in pedidos:
+                        raise ValueError(f'Pilha {pilha}: aguarde a liberação administrativa de {etapa.lower()}.')
+                    dados = painel['pilhas'][pilha]['etapas'][etapa]
+                    chave = pilha, etapa
+                    if revisoes and chave in revisoes and revisoes[chave] != dados['revisao']:
+                        raise ValueError(f'Pilha {pilha}: o andamento de {etapa.lower()} mudou. Confira a impressão novamente.')
+                    self._confirmar_pilha_impressa(con, (lote, pilha, etapa), dados, operador, agora)
 
     @staticmethod
     def _confirmar_pilha_impressa(con, chave, dados, operador, agora):
@@ -5071,7 +5168,10 @@ class DPrintRepositorioProducao:
         agora = datetime.now().isoformat(timespec='seconds')
         with self._conectar(escrita=True) as con:
             painel = self._painel(con, lote)
+            pedidos = gprint_pilhas_em_realocacao(painel, etapa)
             for pilha in pilhas:
+                if pilha in pedidos:
+                    raise ValueError(f'Pilha {pilha}: aguarde a liberação administrativa de {etapa.lower()}.')
                 dados = painel['pilhas'][pilha]['etapas'][etapa]
                 if dados['impressa'] or dados['imprimindo']:
                     continue
@@ -5086,6 +5186,10 @@ class DPrintRepositorioProducao:
             raise PermissionError('Somente administradores podem liberar este TXT.')
         agora = datetime.now().isoformat(timespec='seconds')
         with self._conectar(escrita=True) as con:
+            if impresso:
+                pedidos = {'realocacoes_pendentes': self._realocacoes_pendentes(con, lote)}
+                if pilha in gprint_pilhas_em_realocacao(pedidos, etapa):
+                    raise ValueError('A pilha aguarda liberação administrativa. Atualize o painel.')
             chave = lote, pilha, etapa, pos, token
             linha = con.execute("""SELECT estado, aceitos, salvos FROM producao_execucao_etapa
                 WHERE lote=? AND pilha=? AND etapa=? AND pos=? AND execucao=?""", chave).fetchone()
@@ -5155,7 +5259,10 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._barras_lote = {}
         self._linhas_lote = {}
         self._redesenho_barras = None
+        self._cores_producao = {}
         self._resumo = tk.StringVar()
+        self._indicadores_lote = {rotulo: tk.StringVar(value='—')
+                                 for rotulo in ('Pilhas prontas', 'Em processo', 'Unid. impressas')}
         self._titulo_lote = tk.StringVar()
         self._vinculo_lote = tk.StringVar()
         self._mensagem = tk.StringVar()
@@ -5163,13 +5270,14 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._entrega_txt = tk.StringVar()
         self._resumo_txt = tk.StringVar()
         self._comandos = []
+        self._aplicar_tema_producao()
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
         topo = ttk.Frame(self)
         topo.grid(row=0, column=0, sticky='ew', pady=(0, 8))
         ttk.Label(topo, text='Controle de Produção', font=('Segoe UI', 17, 'bold')).pack(side='left')
-        self._botao(topo, 'Atualizar', self.atualizar, 'secondary-outline', 'right')
+        self._botao(topo, 'Atualizar', self.atualizar, 'secondary', 'right')
         self._adicionar_lote_btn = None
         if app.conta.preimpressao:
             self._adicionar_lote_btn = self._botao(topo, 'Adicionar lote', self._adicionar_lote, 'primary', 'right')
@@ -5181,7 +5289,7 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._criar_filtros_lote(lista)
         barra_lista = ttk.Frame(lista)
         barra_lista.grid(row=1, column=0, sticky='ew', pady=(0, 8))
-        ttk.Label(barra_lista, textvariable=self._resumo_lista).pack(side='left', padx=(0, 6))
+        ttk.Label(barra_lista, textvariable=self._resumo_lista, font=('Segoe UI', 9, 'bold')).pack(side='left', padx=(0, 6))
         ttk.Label(barra_lista, text='Ordenar por').pack(side='left', padx=(8, 4))
         ordenar = ttk.Combobox(barra_lista, textvariable=self._ordem_lotes, state='readonly', width=22,
                                values=('Prioridade', 'Lote crescente', 'Lote decrescente',
@@ -5193,7 +5301,7 @@ class DPrintControleProducaoTab(ttk.Frame):
                             values=('Visão geral', 'Visão detalhada'))
         visao.pack(side='left', padx=(10, 0))
         visao.bind('<<ComboboxSelected>>', self._alterar_visao_lotes)
-        self._mais = self._botao(barra_lista, 'Mais detalhes', self._abrir_selecionado, 'primary', 'right')
+        self._mais = self._botao(barra_lista, 'Abrir lote', self._abrir_selecionado, 'primary', 'right')
         self._cliente_btn = self._botao(barra_lista, 'Alterar cliente', self._alterar_cliente, 'secondary-outline', 'right')
         prioridade = ttk.Frame(barra_lista)
         if app.conta.admin:
@@ -5206,14 +5314,21 @@ class DPrintControleProducaoTab(ttk.Frame):
                                                   'secondary-outline', 'left')
         quadro_lotes = ttk.Frame(lista)
         quadro_lotes.grid(row=2, column=0, sticky='nsew')
+        self._largura_indicador_progresso = 24 + int(self.tk.call('font', 'measure', 'TkDefaultFont', '100%'))
+        largura_progressos = 14 + len(DPRINT_ETAPAS_PROGRESSO_LOTE) * self._largura_indicador_progresso
         self._lotes = self._grade(quadro_lotes, (
             ('lote', 'Lote', 174, 'w'), ('op', 'OP', 58, 'w'), ('cliente', 'Cliente', 99, 'w'),
             ('prioridade', 'Prioridade', 70, 'w'), ('unidades', 'Total unid.', 78, 'e'),
-            ('capa', 'Capa', 166, 'w'), ('miolo', 'Miolo', 166, 'w'),
-            ('progresso', 'Progresso do lote', 220, 'w'),
-            ('situacao', 'Situação', 124, 'w'), ('alerta', 'Alerta de prazo', 134, 'w'),
+            ('capa', 'Capa', 181, 'w'), ('miolo', 'Miolo', 181, 'w'),
+            ('progresso', 'Progressão de lote', largura_progressos, 'w'),
+            ('situacao', 'Situação', 165, 'w'), ('alerta', 'Alerta de prazo', 166, 'w'),
         ), altura=7, expandir=('lote', 'capa', 'miolo', 'progresso', 'alerta'), horizontal=True,
             ao_redesenhar=self._agendar_barras_lote)
+        for coluna in ('capa', 'miolo'):
+            self._lotes.column(coluna, minwidth=164)
+        self._lotes.column('progresso', minwidth=largura_progressos)
+        self._lotes.column('situacao', minwidth=142)
+        self._lotes.column('alerta', minwidth=148)
         self._lotes.bind('<Configure>', self._agendar_barras_lote, add='+')
         self._lotes.bind('<<ThemeChanged>>', self._estilo_lotes, add='+')
         self._menu_lote = tk.Menu(self._lotes, tearoff=False) if app.conta.admin else None
@@ -5222,10 +5337,10 @@ class DPrintControleProducaoTab(ttk.Frame):
         rodape_lista = ttk.Frame(lista)
         rodape_lista.grid(row=3, column=0, sticky='ew', pady=(4, 0))
         self._legenda_progresso = ttk.Frame(rodape_lista)
-        for tipo, rotulo in DPRINT_ROTULOS_MOVIMENTO.items():
-            ttk.Label(self._legenda_progresso, text='■', foreground=DPRINT_CORES_MOVIMENTO[tipo]).pack(side='left')
-            ttk.Label(self._legenda_progresso, text=rotulo).pack(side='left', padx=(4, 14))
-        ttk.Label(rodape_lista, text='Prazos contados a partir da entrada').pack(side='right')
+        for rotulo, _, _, cor in DPRINT_ETAPAS_PROGRESSO_LOTE:
+            ttk.Label(self._legenda_progresso, text='■', foreground=cor).pack(side='left')
+            ttk.Label(self._legenda_progresso, text=rotulo).pack(side='left', padx=(4, 12))
+        ttk.Label(rodape_lista, text='Prazos contados a partir da entrada', style='DPrintProducaoSuave.TLabel').pack(side='right')
         self._alterar_visao_lotes()
         self._lotes.bind('<<TreeviewSelect>>', self._selecionar_lote)
         self._lotes.bind('<Double-1>', lambda _e: self._abrir_selecionado())
@@ -5234,38 +5349,46 @@ class DPrintControleProducaoTab(ttk.Frame):
         painel = self._detalhes = ttk.Frame(self)
         painel.grid(row=1, column=0, sticky='nsew')
         painel.columnconfigure(0, weight=1)
-        painel.rowconfigure(1, weight=1)
+        painel.rowconfigure(2, weight=1)
         barra_lote = ttk.Frame(painel)
-        barra_lote.grid(row=0, column=0, sticky='ew', pady=(0, 6))
-        self._botao(barra_lote, 'Voltar aos lotes', self._voltar, 'secondary-outline', 'left')
-        bloco = ttk.Frame(barra_lote)
-        bloco.pack(side='left', fill='x', expand=True, padx=8)
-        ttk.Label(bloco, textvariable=self._titulo_lote, font=('Segoe UI', 12, 'bold')).pack(anchor='w')
-        ttk.Label(bloco, textvariable=self._vinculo_lote).pack(anchor='w')
-        ttk.Label(bloco, textvariable=self._resumo).pack(anchor='w')
-        self._finalizar_btn = self._botao(barra_lote, 'Finalizar pilha(s)', self._confirmar_pilhas,
-                                          'success', 'right')
+        barra_lote.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 7))
+        self._botao(barra_lote, '← Voltar aos lotes', self._voltar, 'secondary', 'left')
         self._botao(barra_lote, 'Editar lote', self._editar_lote, 'secondary-outline', 'right')
         if app.conta.preimpressao:
             self._botao(barra_lote, 'Vincular', self._vincular, 'secondary-outline', 'right')
         self._botao(barra_lote, 'Tempos do lote', self._abrir_tempos_lote, 'secondary-outline', 'right')
-        self._botao(barra_lote, 'Realocação', self._abrir_realocacao, 'secondary-outline', 'right')
+        self._botao(barra_lote, 'Realocação', self._abrir_realocacao, 'warning-outline', 'right')
         self._liberar_realocacao = None
         if app.conta.admin:
             self._liberar_realocacao = self._botao(barra_lote, 'Liberar reenvio', self._abrir_pedidos_realocacao,
-                                                   'warning-outline', 'right')
+                                                   'warning', 'right')
         self._janela_tempos = None
+        self._criar_cabecalho_lote(painel)
         corpo = self._criar_rolagem_detalhes(painel)
 
-        quadro_pilhas = ttk.LabelFrame(corpo, text='Pilhas do lote', padding=6)
-        quadro_pilhas.grid(row=0, column=0, sticky='nsew', pady=(0, 6))
+        quadro_pilhas = ttk.LabelFrame(corpo, text='Pilhas do lote', style='DPrintProducao.TLabelframe', padding=8)
+        quadro_pilhas.grid(row=0, column=0, sticky='nsew', pady=(0, 9))
         barra_pilhas = ttk.Frame(quadro_pilhas)
         barra_pilhas.pack(fill='x', pady=(0, 5))
         self._grupo_btn = self._botao(barra_pilhas, 'Enviar em grupo', self._escolher_grupo_pilhas,
-                                      'primary-outline', 'left')
+                                      'primary-outline', 'right')
+        ttk.Label(barra_pilhas, text='Pilha para status').pack(side='left', padx=(0, 6))
+        self._pilha_status = ttk.Combobox(barra_pilhas, state='disabled', width=5)
+        self._pilha_status.pack(side='left')
+        self._pilha_status.bind('<<ComboboxSelected>>', self._selecionar_pilha_para_status)
+        self._etapa_status = ttk.Combobox(barra_pilhas, textvariable=self._etapa,
+                                        values=tuple(DPRINT_ETAPAS_PRODUCAO.values()), state='readonly', width=8)
+        self._etapa_status.pack(side='left', padx=(4, 0))
+        self._etapa_status.bind('<<ComboboxSelected>>', self._mudar_etapa)
+        self._status_pilhas = ttk.Combobox(barra_pilhas, state='disabled', width=19)
+        self._status_pilhas.pack(side='left', padx=(4, 0))
+        self._status_pilhas.bind('<<ComboboxSelected>>', self._alterar_status_pilhas)
+        self._ver_quantidades_btn = self._botao(barra_pilhas, 'Ver quantidades', self._ver_quantidades_pilha,
+                                               'secondary-outline', 'left')
+        self._finalizar_btn = self._botao(barra_pilhas, 'Finalizar pilha', self._confirmar_pilhas,
+                                          'success', 'left')
         self._resumo_pilhas = tk.StringVar()
-        ttk.Label(barra_pilhas, textvariable=self._resumo_pilhas).pack(side='left', padx=8)
-        ttk.Label(barra_pilhas, text='Ctrl ou Shift para ajustar a seleção').pack(side='right', padx=4)
+        ttk.Label(barra_pilhas, textvariable=self._resumo_pilhas, style='DPrintProducaoSuave.TLabel').pack(side='right', padx=6)
         grade_pilhas = ttk.Frame(quadro_pilhas)
         grade_pilhas.pack(fill='both', expand=True)
         self._pilhas = self._grade(grade_pilhas, (
@@ -5276,10 +5399,10 @@ class DPrintControleProducaoTab(ttk.Frame):
             ('miolo', 'Miolo', 152, 'w'),
             ('destino_miolo', 'Máquinas do miolo', 165, 'w'),
             ('estado', 'Situação', 118, 'w'),
-        ), altura=7, expandir=('capa', 'miolo', 'destino_miolo', 'estado'), selecao='extended')
+        ), altura=5, expandir=('capa', 'miolo', 'destino_miolo', 'estado'), selecao='extended')
         self._pilhas.bind('<<TreeviewSelect>>', self._mudar_pilha)
 
-        trabalho = ttk.LabelFrame(corpo, text='TXT e impressão', padding=6)
+        trabalho = ttk.LabelFrame(corpo, text='TXT e impressão', style='DPrintProducao.TLabelframe', padding=8)
         trabalho.grid(row=1, column=0, sticky='nsew')
         trabalho.columnconfigure(0, weight=1)
         seletores = ttk.Frame(trabalho)
@@ -5304,21 +5427,21 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._aplicar_txt_btn = self._botao(atribuicao, 'Aplicar aos TXT selecionados',
                                             lambda: self._aplicar_destino(so_selecao=True),
                                             'secondary-outline', 'left')
-        ttk.Label(trabalho, textvariable=self._detalhe, wraplength=700).grid(
+        ttk.Label(trabalho, textvariable=self._detalhe, style='DPrintProducaoSuave.TLabel', wraplength=700).grid(
             row=2, column=0, sticky='ew', pady=(0, 3))
 
         quadro_txt = ttk.Frame(trabalho)
         quadro_txt.grid(row=3, column=0, sticky='nsew')
         trabalho.rowconfigure(3, weight=1)
         self._txt = self._grade(quadro_txt, (
-            ('pilha', 'Pilha', 49, 'center'),
-            ('pasta', 'Pasta dos TXT', 95, 'w'),
-            ('nome', 'TXT', 190, 'w'),
-            ('unidades', 'Unid.', 50, 'e'),
-            ('destino', 'Máquina por TXT', 207, 'w'),
-            ('envio', 'Enviado em', 100, 'center'),
-            ('estado', 'Andamento', 140, 'w'),
-        ), altura=8, expandir=('nome', 'destino', 'estado'), selecao='extended', ao_rolar=self._fechar_editor_txt)
+            ('pilha', 'Pilha', 44, 'center'),
+            ('pasta', 'Pasta dos TXT', 91, 'w'),
+            ('nome', 'TXT', 161, 'w'),
+            ('unidades', 'Unid.', 45, 'e'),
+            ('destino', 'Máquina por TXT', 174, 'w'),
+            ('envio', 'Enviado em', 87, 'center'),
+            ('estado', 'Andamento', 128, 'w'),
+        ), altura=5, expandir=('nome', 'destino', 'estado'), selecao='extended', ao_rolar=self._fechar_editor_txt)
         self._editor_destino = ttk.Combobox(self._txt, state='readonly')
         self._editor_destino.bind('<<ComboboxSelected>>', self._salvar_editor_txt)
         self._editor_destino.bind('<Escape>', self._fechar_editor_txt)
@@ -5333,34 +5456,16 @@ class DPrintControleProducaoTab(ttk.Frame):
         ttk.Label(trabalho, textvariable=self._entrega_txt, wraplength=700).grid(
             row=4, column=0, sticky='ew', pady=(3, 0))
 
-        acoes = ttk.Frame(trabalho)
-        acoes.grid(row=5, column=0, sticky='ew', pady=(5, 0))
-        self._carregar_btn = self._botao(acoes, 'Carregar no Miolo', self._carregar_etapa, 'primary', 'left')
-        ttk.Label(acoes, text='Status das pilhas').pack(side='left', padx=(10, 4))
-        self._status_pilhas = ttk.Combobox(acoes, state='disabled', width=18)
-        self._status_pilhas.pack(side='left')
-        self._status_pilhas.bind('<<ComboboxSelected>>', self._alterar_status_pilhas)
-        self._txt_impresso_btn = self._botao(acoes, 'Confirmar TXT impresso',
-                                            lambda: self._resolver_txt(True), 'secondary-outline', 'left')
-        self._pendencia_btn = self._botao(acoes, 'Resolver pendência', self._abrir_pendencia, 'warning-outline', 'left')
-        self._liberar_btn = None
-        self._ajustes_btn = None
-        if app.conta.admin:
-            self._liberar_btn = self._botao(acoes, 'Liberar TXT pendente',
-                                            lambda: self._resolver_txt(False), 'warning-outline', 'left')
-            self._ajustes_btn = ttk.Menubutton(acoes, text='Ajustar andamento', bootstyle='secondary-outline')
-            self._ajustes_btn.pack(side='left', padx=4)
-            menu = tk.Menu(self._ajustes_btn, tearoff=False)
-            for rotulo, acao in (('Sem andamento', 'pendente'), ('Marcar para reenvio', 'reenvio')):
-                menu.add_command(label=rotulo, command=lambda a=acao, t=rotulo: self._ajustar_andamento(a, t))
-            self._ajustes_btn.configure(menu=menu)
-            self._comandos.append(self._ajustes_btn)
+        self._criar_acoes_impressao(painel)
         self._vincular_rolagem_detalhes(self._visual_detalhes)
 
         rodape = ttk.Frame(self)
         rodape.grid(row=2, column=0, sticky='ew', pady=(6, 0))
-        ttk.Label(rodape, text='Envio registrado pelo LPR · Impressão confirmada pelo operador').pack(side='left')
+        ttk.Label(rodape, text='Envio registrado pelo LPR · Impressão confirmada pelo operador',
+                  style='DPrintProducaoSuave.TLabel').pack(side='left')
         ttk.Label(rodape, textvariable=self._mensagem, bootstyle='info').pack(side='right')
+        self.bind('<<ThemeChanged>>', self._aplicar_tema_producao, add='+')
+        self._estilizar_tabelas_producao()
         self._lista.tkraise()
         self._atualizar_botoes()
         self._timer_producao = self.after(20_000, self._relogio)
@@ -5371,6 +5476,105 @@ class DPrintControleProducaoTab(ttk.Frame):
         botao.pack(side=lado, padx=(4, 0))
         self._comandos.append(botao)
         return botao
+
+    def _criar_cabecalho_lote(self, parent):
+        cartao = ttk.Frame(parent, padding=(12, 9), style='DPrintProducaoPainel.TFrame')
+        cartao.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(0, 9))
+        cartao.columnconfigure(0, weight=1)
+        identidade = ttk.Frame(cartao, style='DPrintProducaoPainel.TFrame')
+        identidade.grid(row=0, column=0, sticky='w', padx=(0, 10))
+        ttk.Label(identidade, textvariable=self._titulo_lote, style='DPrintProducaoPainel.TLabel',
+                  font=('Segoe UI', 14, 'bold'), wraplength=420).pack(anchor='w')
+        ttk.Label(identidade, textvariable=self._vinculo_lote, style='DPrintProducaoNota.TLabel',
+                  wraplength=420).pack(anchor='w', pady=(3, 0))
+
+        contadores = ttk.Frame(cartao, style='DPrintProducaoPainel.TFrame')
+        contadores.grid(row=0, column=1, sticky='e')
+        for coluna, (rotulo, valor) in enumerate(self._indicadores_lote.items()):
+            ttk.Label(contadores, textvariable=valor, style='DPrintProducaoPainel.TLabel',
+                      font=('Segoe UI', 13, 'bold')).grid(row=0, column=coluna, padx=10)
+            ttk.Label(contadores, text=rotulo, style='DPrintProducaoNota.TLabel').grid(row=1, column=coluna, padx=10)
+        self._aviso_lote = ttk.Label(cartao, textvariable=self._resumo, style='DPrintProducaoPainel.TLabel')
+        self._aviso_lote.grid(row=1, column=0, columnspan=2, sticky='w', pady=(5, 0))
+        self._aviso_lote.grid_remove()
+
+    def _criar_acoes_impressao(self, parent):
+        acoes = ttk.Frame(parent, padding=(4, 5), style='DPrintProducaoPainel.TFrame')
+        acoes.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(7, 0))
+        self._carregar_btn = self._botao(acoes, 'Carregar no Miolo', self._carregar_etapa, 'primary', 'left')
+        self._txt_impresso_btn = self._botao(acoes, 'Confirmar TXT impresso',
+                                            self._confirmar_txt_enviado, 'success-outline', 'left')
+        self._pendencia_btn = self._botao(acoes, 'Resolver pendência', self._abrir_pendencia, 'warning-outline', 'left')
+        self._liberar_btn = None
+        self._ajustes_btn = None
+        if self.app.conta.admin:
+            self._ajustes_btn = ttk.Menubutton(acoes, text='Ajustar andamento', bootstyle='secondary-outline')
+            self._ajustes_btn.pack(side='right', padx=4)
+            menu = tk.Menu(self._ajustes_btn, tearoff=False)
+            for rotulo, acao in (('Sem andamento', 'pendente'), ('Marcar para reenvio', 'reenvio')):
+                menu.add_command(label=rotulo, command=lambda a=acao, t=rotulo: self._ajustar_andamento(a, t))
+            self._ajustes_btn.configure(menu=menu)
+            self._comandos.append(self._ajustes_btn)
+            self._liberar_btn = self._botao(acoes, 'Liberar TXT pendente',
+                                            lambda: self._resolver_txt(False), 'warning-outline', 'right')
+
+    def _misturar_cores(self, fundo, cor, intensidade):
+        base = self.winfo_rgb(fundo)
+        acento = self.winfo_rgb(cor)
+        return '#' + ''.join(f'{round((a + (b-a)*intensidade) / 257):02x}' for a, b in zip(base, acento))
+
+    def _aplicar_tema_producao(self, _evento=None):
+        estilo = self.app.style
+        fundo = estilo.lookup('TFrame', 'background') or '#FFFFFF'
+        texto = estilo.lookup('TLabel', 'foreground') or '#202124'
+        fundo_tabela = estilo.lookup('Treeview', 'background') or fundo
+        cor_tabela = estilo.lookup('Treeview', 'foreground') or texto
+        paleta = getattr(estilo, 'colors', None)
+        cores = {
+            'tema': estilo.theme_use(), 'fundo': fundo, 'texto': texto,
+            'tabela': fundo_tabela, 'texto_tabela': cor_tabela,
+            'selecao': estilo.lookup('Treeview', 'background', ('selected',)) or '#25577C',
+            'texto_selecao': estilo.lookup('Treeview', 'foreground', ('selected',)) or '#FFFFFF',
+            'primaria': getattr(paleta, 'primary', '#3965A8'),
+            'sucesso': getattr(paleta, 'success', '#20A46B'),
+            'atencao': getattr(paleta, 'warning', '#C69124'),
+        }
+        if all(self._cores_producao.get(chave) == cor for chave, cor in cores.items()):
+            return
+        painel = self._misturar_cores(fundo, texto, .055)
+        secundario = self._misturar_cores(fundo, texto, .78)
+        cores['alternada'] = self._misturar_cores(fundo_tabela, cor_tabela, .047)
+        self._cores_producao = cores
+
+        estilo.configure('DPrintProducaoPainel.TFrame', background=painel)
+        estilo.configure('DPrintProducaoPainel.TLabel', background=painel, foreground=texto)
+        estilo.configure('DPrintProducaoNota.TLabel', background=painel, foreground=secundario)
+        estilo.configure('DPrintProducaoSuave.TLabel', background=fundo, foreground=secundario)
+        estilo.configure('DPrintProducao.TLabelframe', background=fundo)
+        self.tk.call('ttk::style', 'configure', 'DPrintProducao.TLabelframe.Label',
+                     '-background', fundo, '-foreground', texto, '-font', ('Segoe UI', 10, 'bold'))
+        if hasattr(self, '_txt'):
+            self._estilizar_tabelas_producao()
+
+    def _estilizar_tabelas_producao(self):
+        estilo = self.app.style
+        cores = self._cores_producao
+        fundo_tabela, cor_tabela = cores['tabela'], cores['texto_tabela']
+        cabecalho = self._misturar_cores(fundo_tabela, cor_tabela, .10)
+        pronta = self._misturar_cores(cor_tabela, cores['sucesso'], .48)
+        atencao = self._misturar_cores(cor_tabela, cores['atencao'], .48)
+        for tabela, nome in ((self._lotes, 'DPrintProducaoLotes.Treeview'),
+                             (self._pilhas, 'DPrintProducaoPilhas.Treeview'), (self._txt, 'DPrintProducaoTXT.Treeview')):
+            estilo.configure(nome, background=fundo_tabela, fieldbackground=fundo_tabela, foreground=cor_tabela)
+            self.tk.call('ttk::style', 'configure', f'{nome}.Heading', '-background', cabecalho,
+                         '-foreground', cor_tabela, '-padding', (8, 5), '-font', ('Segoe UI', 9, 'bold'))
+            tabela.tag_configure('alternada', background=cores['alternada'])
+            tabela.tag_configure('pronta', foreground=pronta)
+            tabela.tag_configure('atencao', foreground=atencao)
+        estilo.configure('DPrintProducaoPilhas.Treeview', rowheight=max(24, int(
+            self.tk.call('font', 'metrics', 'TkDefaultFont', '-linespace')) + 8))
+        self._pilhas.configure(style='DPrintProducaoPilhas.Treeview')
+        self._agendar_barras_lote()
 
     def _escolher_grupo_pilhas(self):
         pilhas = self._pilhas.get_children()
@@ -5409,7 +5613,7 @@ class DPrintControleProducaoTab(ttk.Frame):
                 mensagem.set('Escolha uma pilha final depois da inicial.')
                 return
             janela.destroy()
-            self._selecionar_grupo_pilhas(pilhas[inicio:fim + 1])
+            self._selecionar_pilhas(pilhas[inicio:fim + 1])
 
         mensagem = tk.StringVar(master=janela)
         ttk.Label(painel, textvariable=mensagem, bootstyle='warning').pack(anchor='w', pady=(0, 6))
@@ -5423,11 +5627,16 @@ class DPrintControleProducaoTab(ttk.Frame):
         janela.grab_set()
         primeira.focus_set()
 
-    def _selecionar_grupo_pilhas(self, pilhas):
+    def _selecionar_pilhas(self, pilhas):
         self._pilhas.selection_set(*pilhas)
         self._pilhas.focus(pilhas[0])
         self._pilhas.see(pilhas[0])
         self._mudar_pilha()
+
+    def _selecionar_pilha_para_status(self, _evento=None):
+        pilha = self._pilha_status.get()
+        if not self.ocupado and self._lote and self._pilhas.exists(pilha):
+            self._selecionar_pilhas((pilha,))
 
     def _janela_realocacao(self, titulo):
         janela = tk.Toplevel(self)
@@ -5647,11 +5856,11 @@ class DPrintControleProducaoTab(ttk.Frame):
     def _criar_rolagem_detalhes(self, parent):
         visual = self._visual_detalhes = tk.Canvas(parent, highlightthickness=0, borderwidth=0,
                                                   width=1, height=1, yscrollincrement=24)
-        visual.grid(row=1, column=0, sticky='nsew')
+        visual.grid(row=2, column=0, sticky='nsew')
         vertical = ttk.Scrollbar(parent, orient='vertical', command=visual.yview)
-        vertical.grid(row=1, column=1, sticky='ns')
+        vertical.grid(row=2, column=1, sticky='ns')
         horizontal = ttk.Scrollbar(parent, orient='horizontal', command=visual.xview)
-        horizontal.grid(row=2, column=0, sticky='ew')
+        horizontal.grid(row=3, column=0, sticky='ew')
         visual.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         corpo = ttk.Frame(visual)
         corpo.columnconfigure(0, weight=1)
@@ -5659,9 +5868,14 @@ class DPrintControleProducaoTab(ttk.Frame):
 
         def ajustar(_evento=None):
             largura = max(corpo.winfo_reqwidth(), visual.winfo_width())
+            altura = corpo.winfo_reqheight()
             visual.itemconfigure(janela, width=largura)
-            visual.configure(scrollregion=(0, 0, largura, corpo.winfo_reqheight()),
+            visual.configure(scrollregion=(0, 0, largura, altura),
                              background=self.app.style.lookup('TFrame', 'background') or '#FFFFFF')
+            if altura > visual.winfo_height():
+                vertical.grid()
+            else:
+                vertical.grid_remove()
             if largura > visual.winfo_width():
                 horizontal.grid()
             else:
@@ -5724,36 +5938,40 @@ class DPrintControleProducaoTab(ttk.Frame):
                 row=linha+1, column=1, columnspan=len(colunas)-1, sticky='w', padx=6, pady=(0, 3))
 
     def _criar_filtros_lote(self, parent):
-        filtros = ttk.LabelFrame(parent, text='Filtros da produção', padding=6)
+        filtros = ttk.LabelFrame(parent, text='Filtros da produção', style='DPrintProducao.TLabelframe', padding=(9, 7))
         filtros.grid(row=0, column=0, sticky='ew', pady=(0, 8))
         busca = ttk.Frame(filtros)
-        busca.pack(fill='x', pady=(0, 4))
-        ttk.Label(busca, text='Lote ou OP').grid(row=0, column=0, sticky='w', padx=(0, 4))
-        ttk.Entry(busca, textvariable=self._busca, width=19).grid(row=0, column=1, padx=(0, 9))
-        for coluna, texto, variavel in ((4, 'Vinculado de', self._data_de), (6, 'Até', self._data_ate)):
-            ttk.Label(busca, text=texto).grid(row=0, column=coluna, padx=(0, 4))
-            campo = ttk.Entry(busca, textvariable=variavel, width=12)
-            campo.grid(row=0, column=coluna + 1, padx=(0, 9))
-            campo.bind('<Return>', lambda _e: self._aplicar_periodo())
-        ttk.Label(busca, text='dd/mm/aaaa').grid(row=0, column=8, sticky='w')
+        busca.pack(fill='x', pady=(0, 6))
+        busca.columnconfigure(0, weight=1)
+        for coluna, rotulo, variavel, largura in ((0, 'Lote ou OP', self._busca, 18),
+                (2, 'Vinculado de (dd/mm/aaaa)', self._data_de, 12), (3, 'Até', self._data_ate, 12)):
+            ttk.Label(busca, text=rotulo, style='DPrintProducaoSuave.TLabel').grid(
+                row=0, column=coluna, sticky='w', padx=(0, 10), pady=(0, 3))
+            campo = ttk.Entry(busca, textvariable=variavel, width=largura)
+            campo.grid(row=1, column=coluna, sticky='ew', padx=(0, 10))
+            if coluna:
+                campo.bind('<Return>', lambda _e: self._aplicar_periodo())
         acoes = ttk.Frame(busca)
-        acoes.grid(row=0, column=9, padx=(8, 0))
-        self._botao(acoes, 'Filtrar', self._aplicar_periodo, 'primary', 'left')
+        acoes.grid(row=1, column=4, sticky='e')
+        self._botao(acoes, 'Aplicar datas', self._aplicar_periodo, 'primary-outline', 'left')
         self._botao(acoes, 'Limpar', self._limpar_filtros, 'secondary-outline', 'left')
 
         situacoes = ttk.Frame(filtros)
         situacoes.pack(fill='x')
         campos = (
-            (busca, 2, 'Cliente', 'cliente', 16, (*DPRINT_CLIENTES_PRODUCAO, DPRINT_SEM_CLIENTE_PRODUCAO)),
+            (busca, 1, 'Cliente', 'cliente', 16, (*DPRINT_CLIENTES_PRODUCAO, DPRINT_SEM_CLIENTE_PRODUCAO)),
             (situacoes, 0, 'Situação', 'situacao', 21, (*DPRINT_SITUACOES_LOTE, 'Realocação pendente', 'Perda pendente')),
-            (situacoes, 2, 'Capa', 'CAPA', 18, DPRINT_SITUACOES_ETAPA),
-            (situacoes, 4, 'Miolo', 'MIOLO', 18, DPRINT_SITUACOES_ETAPA),
-            (situacoes, 6, 'Prioridade', 'prioridade', 9, DPRINT_PRIORIDADES_PRODUCAO[::-1]),
+            (situacoes, 1, 'Capa', 'CAPA', 18, DPRINT_SITUACOES_ETAPA),
+            (situacoes, 2, 'Miolo', 'MIOLO', 18, DPRINT_SITUACOES_ETAPA),
+            (situacoes, 3, 'Prioridade', 'prioridade', 10, DPRINT_PRIORIDADES_PRODUCAO[::-1]),
         )
         for linha, coluna, rotulo, campo, largura, valores in campos:
-            combo = self._combobox(linha, coluna, rotulo, self._filtros_lote[campo], largura,
-                                    lambda _e: self._desenhar_lista())
-            combo.configure(values=('Todos', *valores))
+            ttk.Label(linha, text=rotulo, style='DPrintProducaoSuave.TLabel').grid(
+                row=0, column=coluna, sticky='w', padx=(0, 10), pady=(0, 3))
+            combo = ttk.Combobox(linha, textvariable=self._filtros_lote[campo], width=largura, state='readonly',
+                                 values=('Todos', *valores))
+            combo.grid(row=1, column=coluna, sticky='ew', padx=(0, 10))
+            combo.bind('<<ComboboxSelected>>', lambda _e: self._desenhar_lista())
 
     @staticmethod
     def _combobox(parent, coluna, rotulo, variavel, largura, comando):
@@ -5943,10 +6161,11 @@ class DPrintControleProducaoTab(ttk.Frame):
             alerta = r['alerta'][1]
             estado = ('Pedidos pendentes' if perdas and realocacoes else 'Perda pendente' if perdas else
                       'Realocação pendente' if realocacoes else r['situacao'])
-            progresso = ' · '.join(f'{proporcao:.0%}' for proporcao in gprint_progresso_lote(r).values())
+            _, progresso = gprint_progresso_lote(r)
             self._linhas_lote[r['lote']] = r
             self._lotes.insert('', 'end', iid=r['lote'], values=(
-                r['nome'], r['op'] or '—', cliente, prioridade, unidades, *etapas, progresso, estado, alerta))
+                r['nome'], r['op'] or '—', cliente, prioridade, unidades, *etapas, f'{progresso:.0%}', estado, alerta),
+                tags=('alternada',) if exibidos % 2 else ())
             exibidos += 1
         self._resumo_lista.set(f'{exibidos} de {len(self._registros_lote)} lotes')
         if anterior and self._lotes.exists(anterior[0]):
@@ -5981,7 +6200,10 @@ class DPrintControleProducaoTab(ttk.Frame):
 
     def _estilo_lotes(self, _evento=None):
         estilo = 'DPrintProducaoLotes.Treeview'
-        altura = 48 if self._visao_lotes.get() == 'Visão geral' else 80
+        linha = int(self.tk.call('font', 'metrics', 'TkDefaultFont', '-linespace'))
+        altura = max(82, 3 * (linha + 9) + 10)
+        if self._visao_lotes.get() == 'Visão geral':
+            altura = max(48, linha + 28)
         if str(self.tk.call('ttk::style', 'configure', estilo, '-rowheight')) != str(altura):
             self.tk.call('ttk::style', 'configure', estilo, '-rowheight', altura)
         if self._lotes.cget('style') != estilo:
@@ -5992,29 +6214,44 @@ class DPrintControleProducaoTab(ttk.Frame):
         if self._redesenho_barras is None:
             self._redesenho_barras = self.after_idle(self._desenhar_barras_lote)
 
+    def _desenhar_selo_lote(self, canvas, x, largura, altura, rotulo, fundo, texto, cor):
+        if largura < 20:
+            return
+        meio = altura / 2
+        largura_texto = int(self.tk.call('font', 'measure', 'TkDefaultFont', rotulo))
+        fim = min(x + largura - 5, x + largura_texto + 29)
+        canvas.create_rectangle(x+5, meio-11, fim, meio+11, fill=self._misturar_cores(fundo, cor, .16), outline='')
+        canvas.create_oval(x+10, meio-3, x+16, meio+3, fill=cor, outline='')
+        canvas.create_text(x+21, meio, anchor='w', fill=texto, font='TkDefaultFont', text=rotulo)
+
     def _desenhar_barras_lote(self):
         self._redesenho_barras = None
         tabela = self._lotes
         altura, largura = tabela.winfo_height(), tabela.winfo_width()
         visiveis = dict.fromkeys(tabela.identify_row(y) for y in range(0, altura, 12))
         selecionados = set(tabela.selection())
-        estilo = self.app.style
-        fundo_normal = estilo.lookup('Treeview', 'background') or '#FFFFFF'
-        texto_normal = estilo.lookup('Treeview', 'foreground') or '#202124'
-        fundo_selecao = estilo.lookup('Treeview', 'background', ('selected',)) or '#25577C'
-        texto_selecao = estilo.lookup('Treeview', 'foreground', ('selected',)) or '#FFFFFF'
+        cores = self._cores_producao
+        visao_geral = self._visao_lotes.get() == 'Visão geral'
+        espaco_total = int(self.tk.call('font', 'measure', 'TkHeadingFont', '100%')) + 10 if visao_geral else 0
+        colunas_progresso = [('progresso', 'progresso')] if visao_geral else [('CAPA', 'capa'), ('MIOLO', 'miolo')]
+        trilhas = {}
         ativos = set()
         for lote in visiveis:
             registro = self._linhas_lote.get(lote)
             if not registro:
                 continue
-            fundo, texto = fundo_normal, texto_normal
             if lote in selecionados:
-                fundo, texto = fundo_selecao, texto_selecao
-            celulas = [('PROGRESSO', 'progresso')] if self._visao_lotes.get() == 'Visão geral' else [
-                ('CAPA', 'capa'), ('MIOLO', 'miolo')]
+                fundo, texto = cores['selecao'], cores['texto_selecao']
+            else:
+                fundo = cores['alternada'] if 'alternada' in tabela.item(lote, 'tags') else cores['tabela']
+                texto = cores['texto_tabela']
+            chave_trilha = fundo, texto
+            if chave_trilha not in trilhas:
+                trilhas[chave_trilha] = self._misturar_cores(fundo, texto, .25)
+            trilha = trilhas[chave_trilha]
+            celulas = [*colunas_progresso, ('situacao', 'situacao')]
             if registro['alerta'][0] in DPRINT_CORES_ALERTA:
-                celulas.append((None, 'alerta'))
+                celulas.append(('alerta', 'alerta'))
             for etapa, coluna in celulas:
                 bbox = tabela.bbox(lote, coluna)
                 if not bbox:
@@ -6038,41 +6275,58 @@ class DPrintControleProducaoTab(ttk.Frame):
                 canvas.configure(background=fundo)
                 canvas.delete('all')
                 canvas.place(x=esquerda, y=y, width=direita-esquerda, height=min(h, altura-y))
-                if etapa is None:
+                if etapa == 'alerta':
                     cor, legenda = registro['alerta']
-                    fundo_alerta, texto_alerta = DPRINT_CORES_ALERTA[cor]
-                    dx = x - esquerda
-                    canvas.create_rectangle(dx+4, h//2-12, dx+w-4, h//2+12, fill=fundo_alerta, outline='')
-                    canvas.create_text(dx+9, h//2, anchor='w', fill=texto_alerta, font='TkDefaultFont', text=legenda)
+                    self._desenhar_selo_lote(canvas, x-esquerda, w, h, legenda, fundo, texto, DPRINT_CORES_ALERTA[cor])
                     continue
-                if etapa == 'PROGRESSO':
+                if etapa == 'situacao':
+                    legenda = tabela.set(lote, 'situacao')
+                    if legenda == 'Finalizado':
+                        cor = cores['sucesso']
+                    elif legenda == 'Pendente':
+                        cor = trilha
+                    elif 'pendênc' in legenda.casefold() or 'pendente' in legenda.casefold():
+                        cor = cores['atencao']
+                    else:
+                        cor = cores['primaria']
+                    self._desenhar_selo_lote(canvas, x-esquerda, w, h, legenda, fundo, texto, cor)
+                    continue
+                if etapa == 'progresso':
                     inicio, fim = x-esquerda+6, x-esquerda+w-8
-                    canvas.create_rectangle(inicio, 27, fim, 38, fill='#9CA9B5', outline='')
-                    for indice, (tipo, proporcao) in enumerate(gprint_progresso_lote(registro).items()):
-                        cor = DPRINT_CORES_MOVIMENTO[tipo]
-                        rotulo_x = inicio + indice * 59
-                        canvas.create_rectangle(rotulo_x, 11, rotulo_x+7, 18, fill=cor, outline='')
-                        canvas.create_text(rotulo_x+11, 5, anchor='nw', fill=texto, font='TkDefaultFont', text=f'{proporcao:.0%}')
-                        if proporcao:
-                            inicio_faixa, fim_faixa = (27, 32) if indice == 0 else (33, 38)
-                            canvas.create_rectangle(inicio, inicio_faixa, inicio+(fim-inicio)*proporcao,
-                                                    fim_faixa, fill=cor, outline='')
+                    fases, progresso = gprint_progresso_lote(registro)
+                    topo_barra = h - 18
+                    linha_indicadores = topo_barra / 2
+                    for indice, (rotulo, _, _, cor) in enumerate(DPRINT_ETAPAS_PROGRESSO_LOTE):
+                        posicao = inicio + indice * self._largura_indicador_progresso
+                        canvas.create_rectangle(posicao, linha_indicadores-4, posicao+8, linha_indicadores+4,
+                                                fill=cor, outline='')
+                        canvas.create_text(posicao+12, linha_indicadores, anchor='w', fill=texto, font='TkDefaultFont',
+                                           text=f'{fases[rotulo]:.0%}')
+                    fim_barra = fim - espaco_total
+                    canvas.create_rectangle(inicio, topo_barra, fim_barra, h-7, fill=trilha, outline='')
+                    if progresso:
+                        canvas.create_rectangle(inicio, topo_barra, inicio + (fim_barra-inicio) * progresso, h-7,
+                                                fill=DPRINT_CORES_MOVIMENTO['impresso'], outline='')
+                    canvas.create_text(fim, (topo_barra+h-7)/2, anchor='e', fill=texto, font='TkHeadingFont',
+                                       text=f'{progresso:.0%}')
                     continue
-                dados = registro['etapas'][etapa]
+                dados = registro.get('progresso_etapas', registro['etapas'])[etapa]
+                altura_faixa = (h - 10) / 3
                 for faixa, (nome, feitas, total, cor) in enumerate((
                         ('Pilhas prontas', dados['impressas'], registro['pilhas'], '#8161C3'),
                         ('Envio', dados['unid_enviadas'], registro['unidades'], DPRINT_CORES_MOVIMENTO['enviado']),
                         ('Impressão', dados['unid_impressas'], registro['unidades'], DPRINT_CORES_MOVIMENTO['impresso']))):
-                    topo = 5 + faixa * 24
+                    topo = 5 + faixa * altura_faixa
                     proporcao = f'{self._formatar_unidades(feitas)}/{self._formatar_unidades(total)}'
+                    inicio, fim = x-esquerda+8, x-esquerda+w-9
+                    canvas.create_text(inicio, topo, anchor='nw', fill=texto, font='TkDefaultFont', text=nome)
                     sufixo = ' unid.' if faixa else ''
-                    canvas.create_text(x-esquerda+6, topo, anchor='nw', fill=texto, font='TkDefaultFont',
-                                       text=f'{nome}  {proporcao}{sufixo}')
-                    inicio, fim = x-esquerda+6, x-esquerda+w-8
-                    canvas.create_rectangle(inicio, topo+16, fim, topo+20, fill='#9CA9B5', outline='')
+                    canvas.create_text(fim, topo, anchor='ne', fill=texto, font='TkDefaultFont', text=proporcao+sufixo)
+                    base = topo + altura_faixa - 4
+                    canvas.create_rectangle(inicio, base-4, fim, base, fill=trilha, outline='')
                     if feitas and total:
-                        canvas.create_rectangle(inicio, topo+16, inicio+(fim-inicio)*min(feitas/total, 1),
-                                                topo+20, fill=cor, outline='')
+                        canvas.create_rectangle(inicio, base-4, inicio+(fim-inicio)*min(feitas/total, 1),
+                                                base, fill=cor, outline='')
         for chave in self._barras_lote.keys() - ativos:
             self._barras_lote.pop(chave).destroy()
 
@@ -6330,7 +6584,7 @@ class DPrintControleProducaoTab(ttk.Frame):
         realoca_capa = gprint_pilhas_em_realocacao(self._painel, 'CAPA')
         realoca_miolo = gprint_pilhas_em_realocacao(self._painel, 'MIOLO')
         rotulos = {'perda': 'Perda pendente', 'realocacao': 'Realocação pendente'}
-        for pilha, info in pilhas.items():
+        for indice, (pilha, info) in enumerate(pilhas.items()):
             capa, miolo = (info['etapas'][etapa] for etapa in DPRINT_ETAPAS_PRODUCAO)
             maquinas = gprint_nomes_maquinas_producao(miolo['maquinas'])
             cor = DPRINT_REGRAS_PILHAS[pilha][2].replace('X', '×')
@@ -6338,8 +6592,13 @@ class DPrintControleProducaoTab(ttk.Frame):
             estado = 'Pronta para juntar' if info['estado'] == 'Impressa' else info['estado']
             estado_capa = rotulos.get(realoca_capa.get(pilha), capa['estado'])
             estado_miolo = rotulos.get(realoca_miolo.get(pilha), miolo['estado'])
+            tags = ['alternada'] if indice % 2 else []
+            if info['estado'] == 'Impressa':
+                tags.append('pronta')
+            elif pilha in realoca_capa or pilha in realoca_miolo or info['estado'] == 'Com pendências':
+                tags.append('atencao')
             self._pilhas.insert('', 'end', iid=pilha, values=(pilha, cor, unidades, estado_capa,
-                                estado_miolo, maquinas or '—', estado))
+                                estado_miolo, maquinas or '—', estado), tags=tags)
         selecao = [p for p in selecao if p in pilhas]
         if not selecao and pilhas:
             proxima = self._painel['proximas'][self._etapa_atual()]
@@ -6360,14 +6619,20 @@ class DPrintControleProducaoTab(ttk.Frame):
         prontas = self._painel['totais']['Impressa']
         unidades = self._formatar_unidades(self._painel['unidades'])
         impressos = self._formatar_unidades(self._painel['impressos'])
-        resumo = (f"{prontas}/{len(pilhas)} pilhas prontas · {self._painel['em_processo']} em processo · "
-                  f"{impressos}/{unidades} unid. impressas")
+        self._indicadores_lote['Pilhas prontas'].set(f'{prontas}/{len(pilhas)}')
+        self._indicadores_lote['Em processo'].set(self._formatar_unidades(self._painel['em_processo']))
+        self._indicadores_lote['Unid. impressas'].set(f'{impressos}/{unidades}')
+        avisos = []
         if self._painel['realocacoes_pendentes']:
-            resumo += f" · Pedidos pendentes ({len(self._painel['realocacoes_pendentes'])})"
+            avisos.append(f"Pedidos pendentes ({len(self._painel['realocacoes_pendentes'])})")
         perdas = self._painel['perdas_aprovadas']
         if perdas:
-            resumo += f' · Perdas aprovadas {self._formatar_unidades(sum(perdas.values()))} unid.'
-        self._resumo.set(resumo)
+            avisos.append(f'Perdas aprovadas {self._formatar_unidades(sum(perdas.values()))} unid.')
+        self._resumo.set('  ·  '.join(avisos))
+        if avisos:
+            self._aviso_lote.grid()
+        else:
+            self._aviso_lote.grid_remove()
         self._desenhar_tempos_lote()
         self._mudar_pilha(recarregar=True)
 
@@ -6416,12 +6681,16 @@ class DPrintControleProducaoTab(ttk.Frame):
         if self.ocupado or not self._lote:
             return
         etapa = self._etapa_atual()
+        selecionadas = self._pilhas_selecionadas()
         automatica = DPRINT_PASTA_AUTOMATICA_PRODUCAO
-        pastas = {r for d in self._painel['pilhas'].values() for r in d['etapas'][etapa]['fontes']}
-        rotas = (automatica, *sorted(pastas, key=str.casefold))
+        pedidos = gprint_pilhas_em_realocacao(self._painel, etapa)
+        abertas = {p: d['etapas'][etapa] for p, d in self._painel['pilhas'].items()
+                   if not gprint_trava_txts_producao(d['etapas'][etapa], pedidos.get(p))}
+        pastas = {r for dados in abertas.values() for r in dados['fontes']}
+        rotas = (automatica, *sorted(pastas, key=str.casefold)) if abertas.keys() & selecionadas else ()
         self._rotas.configure(values=rotas)
         preferida = self._pastas_preferidas.get((self._lote, etapa), automatica)
-        pasta = preferida if preferida in rotas else automatica
+        pasta = preferida if preferida in rotas else next(iter(rotas), '')
         if self._rota.get() != pasta:
             self._rota.set(pasta)
         self._mudar_rota(recarregar=recarregar)
@@ -6429,7 +6698,8 @@ class DPrintControleProducaoTab(ttk.Frame):
     def _rota_da_pilha(self, pilha, etapa, dados):
         outra = 'CAPA' if etapa == 'MIOLO' else 'MIOLO'
         rota_outra = self._painel['pilhas'][pilha]['etapas'][outra]['rota']
-        return gprint_rota_producao(pilha, etapa, dados, rota_outra, self._rota.get())
+        return gprint_rota_producao(pilha, etapa, dados, rota_outra,
+                                    self._rota.get() or DPRINT_PASTA_AUTOMATICA_PRODUCAO)
 
     def _mudar_rota(self, evento=None, *, recarregar=False):
         if self.ocupado or not self._lote:
@@ -6442,6 +6712,7 @@ class DPrintControleProducaoTab(ttk.Frame):
             self._pastas_preferidas[self._lote, etapa] = pasta
         rotas = []
         avisos = []
+        pedidos = gprint_pilhas_em_realocacao(self._painel, etapa)
         revisao_alterada = False
         for pilha, info in dados.items():
             chave_revisao = self._lote, etapa, pilha
@@ -6450,6 +6721,10 @@ class DPrintControleProducaoTab(ttk.Frame):
                 self.limpar_destinos_planejados(self._lote, etapa, (pilha,), manter_excluidos=True)
                 revisao_alterada = True
             self._revisoes_destinos[chave_revisao] = revisao
+            trava = gprint_trava_txts_producao(info, pedidos.get(pilha))
+            if trava:
+                avisos.append(f'Pilha {pilha} · etapa {trava}')
+                continue
             rota = self._rota_da_pilha(pilha, etapa, info)
             if not automatica and info['rota'] and rota != pasta:
                 avisos.append(f'Pilha {pilha} já iniciada na pasta {rota}')
@@ -6492,7 +6767,8 @@ class DPrintControleProducaoTab(ttk.Frame):
             self._chave_arquivos = chave
             for pilha, variante, lista in arquivos:
                 etapa_pilha = dados[pilha]
-                for pos, arq in enumerate(lista, 1):
+                for arq in lista:
+                    pos = arq['pos']
                     registro = etapa_pilha['execucoes'].get(pos, {})
                     iid = f'{pilha}:{pos}'
                     info = (pilha, variante, pos, arq, registro, etapa_pilha['confirmacao'])
@@ -6524,7 +6800,7 @@ class DPrintControleProducaoTab(ttk.Frame):
         pendentes = self._pendentes_txt()
         em_realocacao = gprint_pilhas_em_realocacao(self._painel, self._etapa_atual())
         planejados = excluidos = 0
-        for iid, info in self._registros_txt.items():
+        for indice, (iid, info) in enumerate(self._registros_txt.items()):
             pilha, rota, _, arq, registro, confirmacao = info
             equipamento = self._destino_planejado(info) if iid in pendentes else None
             planejados += equipamento is not None
@@ -6544,8 +6820,11 @@ class DPrintControleProducaoTab(ttk.Frame):
                 else:
                     nome, estado = DPRINT_SEM_MAQUINA_PRODUCAO, 'Pendente · sem máquina'
                 destino = f'{nome} ▾'
+            tags = ['alternada'] if indice % 2 else []
+            if registro.get('estado') == 'conferir' or estado == 'Pasta com pendência':
+                tags.append('atencao')
             self._txt.item(iid, values=(pilha, rota, arq['nome'], self._formatar_unidades(arq['unidades']),
-                destino, self._data_curta(registro.get('enviado_em', '')), estado))
+                destino, self._data_curta(registro.get('enviado_em', '')), estado), tags=tags)
         resumo = f'{planejados} com máquina · {len(pendentes) - planejados - excluidos} sem máquina' if pendentes else ''
         if excluidos:
             resumo += f' · {excluidos} fora do envio'
@@ -6615,8 +6894,10 @@ class DPrintControleProducaoTab(ttk.Frame):
         elif len(selecao) > 1:
             unidades = sum(self._registros_txt[i][3]['unidades'] for i in selecao if i in self._registros_txt)
             self._entrega_txt.set(f'{len(selecao)} TXT selecionados · {unidades} unidades previstas')
-        else:
+        elif self._registros_txt:
             self._entrega_txt.set('Clique em Máquina por TXT para escolher o destino. Use Ctrl ou Shift para selecionar vários.')
+        else:
+            self._entrega_txt.set('')
         self._atualizar_botoes()
 
     def _chave_destino(self, info):
@@ -6771,41 +7052,53 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._desenhar_txt()
 
     def _pode_confirmar(self, pilhas, etapas):
-        if not pilhas:
+        if not pilhas or any(p in gprint_pilhas_em_realocacao(self._painel, e) for e in etapas for p in pilhas):
             return False
         dados = [self._painel['pilhas'][p]['etapas'][e] for p in pilhas for e in etapas]
         return all(d['impressa'] or (d['pronta_para_confirmar'] and d['envio_confirmado']) for d in dados) and any(
                        d['pronta_para_confirmar'] for d in dados)
 
     def _opcoes_status_pilhas(self):
-        pilhas, etapa = self._pilhas_selecionadas(), self._etapa_atual()
-        dados = self._dados_etapas_selecionadas().values()
+        pilha, etapa = self._pilha_selecionada_para_status(), self._etapa_atual()
+        if not pilha or pilha in gprint_pilhas_em_realocacao(self._painel, etapa):
+            return []
         opcoes = []
-        if (all(d['impressa'] or d['imprimindo'] or d['pode_imprimir_com_envio'] for d in dados)
-                and any(d['pode_imprimir_com_envio'] for d in dados)):
+        if self._painel['pilhas'][pilha]['etapas'][etapa]['pode_imprimir_com_envio']:
             opcoes.append('Imprimindo')
-        if self._pode_confirmar(pilhas, (etapa,)):
+        if self._pode_confirmar((pilha,), (etapa,)):
             opcoes.append('Impresso')
         return opcoes
+
+    def _pilha_selecionada_para_status(self):
+        pilhas = self._pilhas_selecionadas()
+        return pilhas[0] if self._lote and len(pilhas) == 1 and pilhas[0] in self._painel['pilhas'] else ''
+
+    def _ver_quantidades_pilha(self):
+        pilha = self._pilha_selecionada_para_status()
+        if pilha and not self.ocupado:
+            self._conferir_quantidades(pilha, tuple(DPRINT_ETAPAS_PRODUCAO))
 
     def _alterar_status_pilhas(self, _evento=None):
         status = self._status_pilhas.get()
         self._status_pilhas.set('Alterar status')
         if self.ocupado or status not in self._opcoes_status_pilhas():
             return
+        pilha = self._pilha_selecionada_para_status()
+        etapa = self._etapa_atual()
         if status == 'Imprimindo':
-            self._marcar_imprimindo()
+            self._marcar_imprimindo(pilha, etapa)
         elif status == 'Impresso':
-            self._confirmar_impresso((self._etapa_atual(),))
+            self._confirmar_impresso(pilha, (etapa,))
 
     def _atualizar_botoes(self):
         enviar = 'disabled' if self.ocupado else 'normal'
         for botao in self._comandos:
             botao.configure(state=enviar)
-        for combo in (self._etapas, self._rotas, self._destinos):
+        for combo in (self._etapas, self._etapa_status, self._rotas, self._destinos):
             combo.configure(state='disabled' if self.ocupado else 'readonly')
         if self.ocupado:
             self._prioridades.configure(state='disabled')
+            self._pilha_status.configure(state='disabled')
             self._status_pilhas.configure(state='disabled')
             return
         estado_lote = 'normal' if self._lotes.selection() else 'disabled'
@@ -6816,10 +7109,12 @@ class DPrintControleProducaoTab(ttk.Frame):
         self._prioridades.configure(state='readonly' if pode_priorizar else 'disabled')
         pilhas = self._pilhas_selecionadas()
         self._grupo_btn.configure(state='normal' if len(self._pilhas.get_children()) > 1 else 'disabled')
-        self._resumo_pilhas.set(f'Seleção · {", ".join(pilhas)}' if pilhas else '')
+        self._resumo_pilhas.set(f'{len(pilhas)} pilhas para envio' if len(pilhas) > 1 else '')
         etapa = self._etapa_atual()
         selecionados = self._txt.selection()
         pendentes = self._pendentes_txt()
+        self._rotas.configure(state='readonly' if self._rota.get() else 'disabled')
+        self._destinos.configure(state='readonly' if pendentes else 'disabled')
         planejados = sum(self._destino_planejado(info) is not None for info in pendentes.values())
         aplicaveis = {iid for iid, info in pendentes.items() if not self._txt_fora_do_envio(info)}
         self._aplicar_todos_btn.configure(state='normal' if aplicaveis else 'disabled')
@@ -6832,23 +7127,30 @@ class DPrintControleProducaoTab(ttk.Frame):
         legenda = f'Carregar {planejados} TXT {aba}' if planejados else f'Carregar {aba}'
         self._carregar_btn.configure(text=legenda, state='normal' if planejados else 'disabled')
         dados_etapa = self._dados_etapas_selecionadas()
+        pilhas_status = tuple(self._painel.get('pilhas', {})) if self._lote else ()
+        self._pilha_status.configure(values=pilhas_status, state='readonly' if pilhas_status else 'disabled')
+        pilha_status = self._pilha_selecionada_para_status()
+        self._pilha_status.set(pilha_status)
+        self._ver_quantidades_btn.configure(state='normal' if pilha_status else 'disabled')
         opcoes_status = self._opcoes_status_pilhas()
         self._status_pilhas.configure(values=opcoes_status, state='readonly' if opcoes_status else 'disabled')
-        self._status_pilhas.set('Alterar status')
-        self._finalizar_btn.configure(state='normal' if self._pode_confirmar(pilhas, DPRINT_ETAPAS_PRODUCAO) else 'disabled')
+        self._status_pilhas.set('Selecione uma pilha' if len(pilhas) > 1 else 'Alterar status')
+        finalizar = pilha_status and self._pode_confirmar((pilha_status,), DPRINT_ETAPAS_PRODUCAO)
+        self._finalizar_btn.configure(text=f'Finalizar pilha {pilha_status}' if finalizar else 'Finalizar pilha',
+                                      state='normal' if finalizar else 'disabled')
         info = self._registros_txt.get(selecionados[0]) if len(selecionados) == 1 else None
         registro = info[4] if info else {}
         estados_pendentes = ('conferir', 'em_execucao', 'salvo') if self.app.conta.admin else ('conferir', 'em_execucao')
         pendencia = any(r[4].get('estado') in estados_pendentes for r in self._registros_txt.values())
         self._pendencia_btn.configure(state='normal' if pendencia else 'disabled')
-        conferir = registro.get('estado') == 'lpr' and not info[5]
+        conferir = bool(self._txt_enviados_para_conferir())
         self._txt_impresso_btn.configure(state='normal' if conferir else 'disabled')
         if self._liberar_btn is not None:
             liberar = (registro.get('estado') in ('conferir', 'em_execucao')
                        and not registro['aceitos'] and not registro['salvos'])
             self._liberar_btn.configure(state='normal' if liberar else 'disabled')
         if self._ajustes_btn is not None:
-            ativo = bool(dados_etapa) and not any(r['estado'] == 'em_execucao'
+            ativo = bool(pilha_status) and not any(r['estado'] == 'em_execucao'
                     for d in dados_etapa.values() for r in d['execucoes'].values())
             self._ajustes_btn.configure(state='normal' if ativo else 'disabled')
         if self._liberar_realocacao is not None:
@@ -6889,7 +7191,7 @@ class DPrintControleProducaoTab(ttk.Frame):
                        lambda: self.repo.preparar_etapa(lote, etapa, selecao), aplicar)
 
     def _confirmar_pilhas(self):
-        self._confirmar_impresso(tuple(DPRINT_ETAPAS_PRODUCAO))
+        self._confirmar_impresso(self._pilha_selecionada_para_status(), tuple(DPRINT_ETAPAS_PRODUCAO))
 
     def limpar_destinos_planejados(self, lote, etapa, pilhas, *, manter_excluidos=False):
         for chave, nome in tuple(self._destinos_planejados.items()):
@@ -6960,10 +7262,15 @@ class DPrintControleProducaoTab(ttk.Frame):
             return
         lote, etapa = self._lote, self._etapa_atual()
         if selecao is None:
-            selecao = {p: self._rota_da_pilha(p, etapa, d) for p, d in self._dados_etapas_selecionadas().items()}
-        if not lote or not selecao:
+            pilha = self._pilha_selecionada_para_status()
+            if not pilha:
+                return
+            dados = self._painel['pilhas'][pilha]['etapas'][etapa]
+            selecao = {pilha: self._rota_da_pilha(pilha, etapa, dados)}
+        if not lote or len(selecao) != 1:
             return
-        texto = f'{rotulo} em {DPRINT_ETAPAS_PRODUCAO[etapa]} nas pilhas {", ".join(selecao)}?'
+        pilha = next(iter(selecao))
+        texto = f'{rotulo} em {DPRINT_ETAPAS_PRODUCAO[etapa]} na pilha {pilha}?'
         if acao in ('pendente', 'reenvio'):
             texto += '\n\nO progresso dessa etapa será zerado. Confira na impressora os trabalhos já aceitos antes do novo envio.'
         if interrompida:
@@ -6982,49 +7289,130 @@ class DPrintControleProducaoTab(ttk.Frame):
             lote, selecao, etapa, acao, conta, interrompida=interrompida),
                        aplicado)
 
-    def _marcar_imprimindo(self):
-        lote, etapa = self._lote, self._etapa_atual()
+    def _marcar_imprimindo(self, pilha, etapa):
+        lote = self._lote
         conta = self.app.conta
-        pilhas = [p for p, dados in self._dados_etapas_selecionadas().items() if dados['pode_imprimir_com_envio']]
-        if pilhas:
-            self._executar('Registrando início da impressão…', lambda: self.repo.iniciar_impressao(
-                lote, pilhas, etapa, conta.login, conta=conta),
-                           lambda _: self._abrir_lote(lote))
+        self._executar('Registrando início da impressão…', lambda: self.repo.iniciar_impressao(
+            lote, (pilha,), etapa, conta.login, conta=conta), lambda _: self._abrir_lote(lote))
 
-    def _confirmar_impresso(self, etapas):
-        lote, pilhas = self._lote, self._pilhas_selecionadas()
-        nomes = ' e '.join(DPRINT_ETAPAS_PRODUCAO[e] for e in etapas)
-        if not pilhas or not messagebox.askyesno('Controle de Produção',
-                f'Confirma que a impressão de {nomes} foi conferida nas pilhas {", ".join(pilhas)}?',
-                default='no', parent=self):
+    def _confirmar_impresso(self, pilha, etapas):
+        if not pilha or not self._pode_confirmar((pilha,), etapas):
             return
+        lote = self._lote
         conta = self.app.conta
-        self._executar('Registrando impressão…', lambda: self.repo.confirmar_impresso(
-            lote, pilhas, etapas, conta.login, conta=conta),
-                       lambda _: self._abrir_lote(lote))
 
-    def _resolver_txt(self, impresso):
-        selecionado = self._txt.selection()
-        info = self._registros_txt.get(selecionado[0]) if len(selecionado) == 1 else None
-        if not info or (not impresso and not self.app.conta.admin):
+        def registrar(resultados):
+            revisoes = {(pilha, etapa): dados['revisao'] for etapa, dados in resultados.items()}
+            self._executar('Registrando impressão…', lambda: self.repo.confirmar_impresso(
+                lote, (pilha,), etapas, conta.login, conta=conta, revisoes=revisoes), lambda _: self._abrir_lote(lote))
+
+        self._conferir_quantidades(pilha, etapas, ao_confirmar=registrar)
+
+    def _conferir_quantidades(self, pilha, etapas, *, pos=None, ao_confirmar=None):
+        lote = self._lote
+        preferidas = {etapa: self._pastas_preferidas.get((lote, etapa), DPRINT_PASTA_AUTOMATICA_PRODUCAO)
+                      for etapa in etapas}
+
+        def exibir(resultados):
+            escopo = f'Pilha {pilha}' if pos is None else f'Pilha {pilha} · TXT {pos}'
+            linhas = [escopo]
+            for etapa in etapas:
+                dados = resultados.get(etapa)
+                nome = DPRINT_ETAPAS_PRODUCAO[etapa]
+                if dados:
+                    itens, livros, impressoes = (self._formatar_unidades(dados[campo])
+                                                  for campo in ('itens', 'livros', 'impressoes'))
+                    rotulo_itens = 'item' if dados['itens'] == 1 else 'itens'
+                    rotulo_livros = 'livro' if dados['livros'] == 1 else 'livros'
+                    rotulo_impressoes = 'impressão prevista' if dados['impressoes'] == 1 else 'impressões previstas'
+                    linhas.append(f'{nome}\n{itens} {rotulo_itens} · {livros} {rotulo_livros} · '
+                                  f'{impressoes} {rotulo_impressoes}')
+                else:
+                    linhas.append(f'{nome} · Quantidades indisponíveis')
+            texto = '\n\n'.join(linhas)
+            if ao_confirmar is None:
+                messagebox.showinfo('Quantidades da pilha', texto, parent=self)
+            elif messagebox.askyesno('Conferir impressão', texto +
+                    '\n\nVocê contou as impressões e confirmou as quantidades?', default='no', parent=self):
+                ao_confirmar(resultados)
+
+        self._executar('Calculando as quantidades…', lambda: self.repo.conferencia_impressao(
+            lote, pilha, etapas, preferidas, pos=pos), exibir)
+
+    def _txt_enviados_para_conferir(self):
+        pilha, etapa = self._pilha_selecionada_para_status(), self._etapa_atual()
+        if not pilha or pilha in gprint_pilhas_em_realocacao(self._painel, etapa):
+            return []
+        dados = self._painel['pilhas'][pilha]['etapas'][etapa]
+        if dados['impressa']:
+            return []
+        return [(pilha, pos, registro) for pos, registro in dados['execucoes'].items() if registro['estado'] == 'lpr']
+
+    def _confirmar_txt_enviado(self):
+        enviados = self._txt_enviados_para_conferir()
+        if not enviados:
             return
-        lote, etapa = self._lote, self._etapa_atual()
-        pilha, _, pos, _, registro, _ = info
+        janela = tk.Toplevel(self)
+        janela.title('Confirmar TXT impresso')
+        janela.transient(self.winfo_toplevel())
+        corpo = ttk.Frame(janela, padding=12)
+        corpo.pack(fill='both', expand=True)
+        ttk.Label(corpo, text='Selecione o TXT cuja impressão foi conferida.').pack(anchor='w', pady=(0, 8))
+        opcoes = [f'Pilha {pilha} · TXT {pos} · {registro["unidades_txt"]} unid. · {registro["destino"]}'
+                  for pilha, pos, registro in enviados]
+        seletor = ttk.Combobox(corpo, values=opcoes, state='readonly')
+        seletor.pack(fill='x')
+        if len(enviados) == 1:
+            seletor.current(0)
+
+        def confirmar():
+            indice = seletor.current()
+            if indice >= 0:
+                janela.destroy()
+                self._resolver_txt(True, enviados[indice])
+
+        acoes = ttk.Frame(corpo)
+        acoes.pack(fill='x', pady=(10, 0))
+        ttk.Button(acoes, text='Cancelar', command=janela.destroy).pack(side='right')
+        botao = ttk.Button(acoes, text='Confirmar impressão', command=confirmar, bootstyle='primary',
+                            state='normal' if len(enviados) == 1 else 'disabled')
+        botao.pack(side='right', padx=6)
+        seletor.bind('<<ComboboxSelected>>', lambda _e: botao.configure(state='normal'))
+        gprint_centralizar_janela(janela, self, largura=580)
+        janela.grab_set()
+        seletor.focus_set()
+
+    def _resolver_txt(self, impresso, enviado=None):
+        if impresso:
+            if enviado is None:
+                return
+            pilha, pos, registro = enviado
+        else:
+            selecionado = self._txt.selection()
+            info = self._registros_txt.get(selecionado[0]) if len(selecionado) == 1 else None
+            if not info or not self.app.conta.admin:
+                return
+            pilha, _, pos, _, registro, _ = info
         if not registro:
             return
+        lote, etapa = self._lote, self._etapa_atual()
         if not impresso and (self.app.processamento_em_andamento or self.app.aba_miolo.processando
                              or self.app.aba_miolo.finalizando):
             messagebox.showinfo('Controle de Produção', 'Aguarde a finalização do trabalho nesta estação.', parent=self)
             return
-        texto = ('A impressão física de todos os itens deste TXT foi conferida?' if impresso else
-                 'Confirme que a execução anterior parou e que nenhuma cópia deste TXT foi aceita ou impressa. '
-                 'A liberação permite enviar o TXT inteiro novamente.')
-        if not messagebox.askyesno('Controle de Produção', texto, default='no', parent=self):
-            return
         conta = self.app.conta
-        self._executar('Registrando conferência…', lambda: self.repo.resolver_txt(
-            lote, pilha, etapa, pos, registro['execucao'], conta.login, impresso, conta=conta
-        ), lambda _: self._abrir_lote(lote))
+
+        def registrar(_resultados=None):
+            self._executar('Registrando conferência…', lambda: self.repo.resolver_txt(
+                lote, pilha, etapa, pos, registro['execucao'], conta.login, impresso, conta=conta
+            ), lambda _: self._abrir_lote(lote))
+
+        if impresso:
+            self._conferir_quantidades(pilha, (etapa,), pos=pos, ao_confirmar=registrar)
+        elif messagebox.askyesno('Controle de Produção',
+                'Confirme que a execução anterior parou e que nenhuma cópia deste TXT foi aceita ou impressa. '
+                'A liberação permite enviar o TXT inteiro novamente.', default='no', parent=self):
+            registrar()
 
 
 class MioloTab(ttk.Frame):
@@ -7397,10 +7785,6 @@ class MioloTab(ttk.Frame):
         equipamento = equipamentos.get(self.impressora_var.get(), {})
         automatico = self.impressao_auto_var.get()
         controle = self.controle_producao
-        if controle and self.enviar_uma_copia_var.get():
-            messagebox.showwarning('Controle de Produção',
-                'Desmarque Enviar apenas uma cópia para seguir as quantidades do lote.', parent=self)
-            return
         if controle:
             try:
                 controle = self.app.aba_producao.confirmar_equipamentos(controle, equipamentos)
@@ -7436,7 +7820,7 @@ class MioloTab(ttk.Frame):
         self._atualizar_botao_limpeza()
         self.btn_processar.config(state='disabled', text='⏳ Processando...')
         self.btn_select.config(state='disabled')
-        self.btn_cancelar.config(state='normal')
+        self.btn_cancelar.config(state='normal', text='Cancelar…')
         self.status_var.set("Consultando limites de montagem…")
         self.progress['value'] = 0
         self.progress['maximum'] = len(self.processos)
@@ -7447,7 +7831,12 @@ class MioloTab(ttk.Frame):
         self.thread.start()
 
     def cancelar_processamento(self):
-        if self.processando and not self.cancelamento.is_set():
+        if not self.processando:
+            if self.controle_producao and not self.finalizando:
+                self.status_var.set('Carga cancelada antes do processamento')
+                self._voltar_ao_lote_miolo(self.controle_producao)
+            return
+        if not self.cancelamento.is_set():
             seletivo = self._cancelamento_miolo_seletivo
             if seletivo:
                 quantidade = gprint_escolher_cancelamento_producao(self, seletivo)
@@ -7939,7 +8328,8 @@ class MioloTab(ttk.Frame):
                             pendencias_lpr.append({
                                 'processo': p, 'pdf': pdf_guardado or output_path, 'job': job_name,
                                 'copia': copia_num, 'total_envios': qtd_envios,
-                                'job_unico': job_unico_por_montagem, 'log': dados_log,
+                                'job_unico': job_unico_por_montagem or bool(controle and somente_uma_copia),
+                                'log': dados_log,
                                 'situacao': 'conferir' if timeout_lpr else 'reenviar',
                             })
                             if timeout_lpr:
@@ -8076,13 +8466,17 @@ class MioloTab(ttk.Frame):
                 if dados and dados.get('controle_cancelado'):
                     self.app.aba_producao.limpar_destinos_planejados(
                         controle['lote'], 'MIOLO', {a['pilha'] for a in controle['arquivos']}, manter_excluidos=True)
-                self.controle_producao = None
-                self.processos = []
-                self.arquivos_txt = []
-                self.arquivo_txt = ''
-                self._atualizar_lista_miolo()
-                self.file_label.configure(text="Carregue a próxima pilha em Controle de Produção.")
-                self.app.aba_producao.voltar_da_producao(controle)
+                self._voltar_ao_lote_miolo(controle)
+
+    def _voltar_ao_lote_miolo(self, controle):
+        self.controle_producao = None
+        self.processos = []
+        self.arquivos_txt = []
+        self.arquivo_txt = ''
+        self.nome_base_txt = ''
+        self._atualizar_lista_miolo()
+        self.file_label.configure(text='Carregue a próxima pilha em Controle de Produção.')
+        self.app.aba_producao.voltar_da_producao(controle)
 
     def _mostrar_resultado_miolo(self, dados, pendentes, erro):
         self._progresso_miolo = None
@@ -8353,20 +8747,7 @@ class MioloTab(ttk.Frame):
                         "IDENTIFIC": campos[13].strip() if len(campos) > 13 else ""
                     }
 
-                    if cod_acab == "1":
-                        modo = "corta_empilha_rotacionado" if qtd < 10 else "dois_na_folha"
-                    elif cod_acab == "2":
-                        modo = "grampo"
-                    elif cod_acab == "3":
-                        modo = "um_na_folha"
-                    elif cod_acab == "4":
-                        modo = "corta_empilha_rotacionado" if qtd < 10 else "dois_na_folha"
-                    elif cod_acab == "5":
-                        modo = "um_na_folha_atexco"
-                    elif cod_acab == "6":
-                        modo = "dois_na_folha_rotacionado"
-                    else:
-                        modo = "Corta_empilha"
+                    modo = gprint_modo_miolo(cod_acab, qtd)
 
                     partes = processo["FORMATO"].split('_')
                     if len(partes) >= 2:
@@ -8455,6 +8836,8 @@ class MioloTab(ttk.Frame):
 
     def _atualizar_lista_miolo(self):
         controle = self.controle_producao
+        self.btn_cancelar.configure(state='normal' if controle else 'disabled',
+                                    text='Cancelar carga' if controle else 'Cancelar…')
         destinos = controle['equipamentos'] if controle else {}
         gprint_alternar_seletor_producao(self.combo_impressora, self.destinos_miolo_label, controle)
         colunas = self.tree['columns']
@@ -10389,6 +10772,8 @@ class Application:
 
     def _atualizar_lista_capa(self):
         controle = self.controle_capa_producao
+        self.btn_cancelar_capa.configure(state=NORMAL if controle else DISABLED,
+                                         text='Cancelar carga' if controle else 'Cancelar…')
         destinos = controle['equipamentos'] if controle else {}
         pilhas = {os.path.normcase(os.path.normpath(a['caminho'])): a['pilha']
                   for a in controle['arquivos']} if controle else {}
@@ -10443,7 +10828,7 @@ class Application:
         
         self.cancelamento_capa.clear()
         self._cancelamento_capa_seletivo = DPrintCancelamentoSeletivo(controle) if controle else None
-        self.btn_cancelar_capa.config(state=NORMAL)
+        self.btn_cancelar_capa.config(state=NORMAL, text='Cancelar…')
         arquivos = tuple(self.arquivos_selecionados)
         automatico = bool(self.imprimir_automaticamente.get())
         thread = threading.Thread(target=self.processar_arquivos,
@@ -10462,7 +10847,12 @@ class Application:
         self.adicionar_log(texto)
     
     def cancelar_capa(self):
-        if self.processamento_em_andamento and not self.cancelamento_capa.is_set():
+        if not self.processamento_em_andamento:
+            if self.controle_capa_producao:
+                self.status_label.configure(text='Carga cancelada antes do processamento', bootstyle='success')
+                self._voltar_ao_lote_capa(self.controle_capa_producao)
+            return
+        if not self.cancelamento_capa.is_set():
             seletivo = self._cancelamento_capa_seletivo
             if seletivo:
                 quantidade = gprint_escolher_cancelamento_producao(self.root, seletivo)
@@ -10497,12 +10887,14 @@ class Application:
             self.progress_bar['value'] = 100
             self.progress_percent_label.config(text="100%")
         if self.controle_capa_producao:
-            controle = self.controle_capa_producao
-            self.controle_capa_producao = None
-            self.arquivos_selecionados = []
-            self._atualizar_lista_capa()
-            self.file_label.configure(text='Carregue a próxima pilha em Controle de Produção.')
-            self.aba_producao.voltar_da_producao(controle)
+            self._voltar_ao_lote_capa(self.controle_capa_producao)
+
+    def _voltar_ao_lote_capa(self, controle):
+        self.controle_capa_producao = None
+        self.arquivos_selecionados = []
+        self._atualizar_lista_capa()
+        self.file_label.configure(text='Carregue a próxima pilha em Controle de Produção.')
+        self.aba_producao.voltar_da_producao(controle)
 
     def _log_lpr_capa(self, mensagem, nivel="INFO"):
         self.adicionar_log(mensagem)
