@@ -89,7 +89,12 @@ try {
     $manifestoTmp = $manifesto + '.' + [Guid]::NewGuid().ToString('N') + '.part'
     [IO.File]::WriteAllText($manifestoTmp, $arquivo, [Text.Encoding]::ASCII)
     if ([IO.File]::Exists($manifesto)) {
-        [IO.File]::Replace($manifestoTmp, $manifesto, [System.Management.Automation.Language.NullString]::Value)
+        try {
+            [IO.File]::Replace($manifestoTmp, $manifesto, [System.Management.Automation.Language.NullString]::Value)
+        } catch {
+            Write-Warning "A rede recusou a substituicao do indicador. Tentando gravar no arquivo existente."
+            [IO.File]::WriteAllText($manifesto, $arquivo, [Text.Encoding]::ASCII)
+        }
     } else {
         [IO.File]::Move($manifestoTmp, $manifesto)
     }
