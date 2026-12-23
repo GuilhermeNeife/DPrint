@@ -1,10 +1,13 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 set "PROJETO=%~dp0"
 set "VERSAO_ANTERIOR="
 set "VERSAO_NOVA="
 set "BRANCH="
 set "REMOTE="
+set "SOMENTE_GIT="
+set "ARQUIVOS_GIT="
+if /i "%~1"=="/git-only" set "SOMENTE_GIT=1"
 pushd "%PROJETO%" || goto erro_pasta
 
 git rev-parse --is-inside-work-tree >nul
@@ -17,13 +20,26 @@ if not errorlevel 1 set "REMOTE=origin"
 if not defined REMOTE for /f "delims=" %%R in ('git remote') do if not defined REMOTE set "REMOTE=%%R"
 if not defined REMOTE goto erro_remoto
 git diff --cached --quiet
-if errorlevel 1 goto erro_stage
+if errorlevel 2 goto erro_status
+if errorlevel 1 (
+    if not defined SOMENTE_GIT goto erro_stage
+    echo Arquivos que ja estao preparados para o commit:
+    git diff --cached --name-status
+    if errorlevel 1 goto erro_status
+    choice /c SN /n /m "Incluir esses arquivos no commit? [S/N] "
+    if errorlevel 2 goto erro
+    if not errorlevel 1 goto erro
+)
 
 echo Destino Git: %REMOTE% / %BRANCH%
 
 if not exist "VERSAO_DPRINT.txt" goto erro_versao
 for /f "usebackq delims=" %%V in ("VERSAO_DPRINT.txt") do if not defined VERSAO_ANTERIOR set "VERSAO_ANTERIOR=%%V"
 if not defined VERSAO_ANTERIOR goto erro_versao
+if defined SOMENTE_GIT (
+    set "VERSAO_NOVA=%VERSAO_ANTERIOR%"
+    goto preparar_git
+)
 
 echo.
 if defined DPRINT_VERSAO_INTERFACE goto aplicar_incremento
@@ -64,22 +80,43 @@ echo Publicando DPrint %VERSAO_NOVA%...
 call "Gerar_DPrint.bat" /nopause
 if errorlevel 1 goto restaurar_versao
 
+:preparar_git
 git rev-parse --is-inside-work-tree >nul
 if errorlevel 1 goto erro_repo
-for /f "delims=" %%B in ('git branch --show-current') do set "BRANCH=%%B"
-if not defined BRANCH goto erro_branch
+set "BRANCH_ATUAL="
+for /f "delims=" %%B in ('git branch --show-current') do set "BRANCH_ATUAL=%%B"
+if not "%BRANCH_ATUAL%"=="%BRANCH%" goto erro_branch_mudou
 
-git add -A -- . ":(exclude)dist/**" ":(exclude)build/**" ":(exclude)ghostscript/**" ":(exclude)GPrint backup/**" ":(exclude)**/*.exe" ":(exclude)**/*.db" ":(exclude)**/*.sqlite" ":(exclude)**/*.sqlite3" ":(exclude)**/*.pyc" ":(exclude)**/__pycache__/**" ":(exclude)**/*.spec" ":(exclude)**/*.pdf" ":(exclude)**/*.log" ":(exclude)**/.env*" ":(exclude)DPrint_Instalador_Pacote.zip"
-if errorlevel 1 goto erro_repo
+rem O Git lista primeiro os arquivos elegiveis, sem entregar diretorios ignorados ao add.
+for /f "delims=" %%F in ('powershell.exe -NoProfile -Command "[IO.Path]::GetTempFileName()"') do set "ARQUIVOS_GIT=%%F"
+if not defined ARQUIVOS_GIT goto erro_lista_git
+git ls-files -z --modified --deleted --others --exclude-standard -- . ^
+    ":(top,exclude)dist" ":(top,exclude)build" ":(top,exclude)ghostscript" ":(top,exclude)GPrint backup" ^
+    ":(glob,exclude)**/*.exe" ":(glob,exclude)**/*.db" ":(glob,exclude)**/*.sqlite" ":(glob,exclude)**/*.sqlite3" ^
+    ":(glob,exclude)**/*.pyc" ":(glob,exclude)**/__pycache__/**" ":(glob,exclude)**/*.spec" ^
+    ":(glob,exclude)**/*.pdf" ":(glob,exclude)**/*.log" ":(glob,exclude)**/.env*" ^
+    ":(top,exclude)DPrint_Instalador_Pacote.zip" > "%ARQUIVOS_GIT%"
+if errorlevel 1 goto erro_lista_git
+for %%F in ("%ARQUIVOS_GIT%") do if %%~zF GTR 0 git --literal-pathspecs add -A --pathspec-from-file="%ARQUIVOS_GIT%" --pathspec-file-nul
+if errorlevel 1 goto erro_add
+call :limpar_lista_git
 
+git diff --cached --quiet
+if errorlevel 2 goto erro_status
+if not errorlevel 1 goto enviar_git
 git commit -m "DPrint %VERSAO_NOVA%"
 if errorlevel 1 goto erro_commit
 
+:enviar_git
 git push -u "%REMOTE%" "%BRANCH%"
 if errorlevel 1 goto erro_push
 
 echo.
-echo DPrint %VERSAO_NOVA% foi gerado, publicado na rede e enviado ao GitHub.
+if defined SOMENTE_GIT (
+    echo Codigo do DPrint %VERSAO_NOVA% sincronizado com o GitHub.
+) else (
+    echo DPrint %VERSAO_NOVA% foi gerado, publicado na rede e enviado ao GitHub.
+)
 popd
 if not defined DPRINT_VERSAO_INTERFACE pause
 exit /b 0
@@ -106,17 +143,37 @@ goto erro
 echo Nao consegui identificar a branch atual do Git.
 goto erro
 
+:erro_branch_mudou
+echo A branch atual mudou desde o inicio. Volte para %BRANCH% e rode este BAT com /git-only.
+goto erro
+
+:erro_status
+echo O Git nao conseguiu verificar os arquivos preparados. Confira git status.
+goto erro
+
 :erro_stage
 echo Ha arquivos ja preparados no Git. Faca o commit deles manualmente antes de publicar o DPrint.
+echo Se o EXE ja foi publicado, use /git-only para revisar e concluir o commit.
 goto erro
+
+:erro_lista_git
+echo Nao foi possivel listar os arquivos que podem entrar no commit. Confira a mensagem acima.
+goto erro_git
+
+:erro_add
+echo O Git nao conseguiu preparar o commit. Confira a mensagem acima e rode git status.
+goto erro_git
 
 :erro_commit
-echo O EXE ja foi publicado na rede, mas o commit falhou. Confira git status e tente novamente.
-goto erro
+echo O commit falhou. Confira git status e a mensagem acima.
+goto erro_git
 
 :erro_push
-echo O EXE ja foi publicado na rede, mas o push ao GitHub falhou.
-echo Confira sua conexao, autenticacao Git e o remote origin; depois faca o push manualmente.
+echo O push ao GitHub falhou. Confira sua conexao, autenticacao e o remote %REMOTE%.
+goto erro_git
+
+:erro_git
+if not defined SOMENTE_GIT echo O EXE ja foi publicado na rede. Use /git-only para retomar o Git sem gerar outro EXE.
 goto erro
 
 :erro_pasta
@@ -125,8 +182,14 @@ if not defined DPRINT_VERSAO_INTERFACE pause
 exit /b 1
 
 :erro
+call :limpar_lista_git
 echo.
 echo Publicacao interrompida.
 popd
 if not defined DPRINT_VERSAO_INTERFACE pause
 exit /b 1
+
+:limpar_lista_git
+if defined ARQUIVOS_GIT if exist "%ARQUIVOS_GIT%" del /q "%ARQUIVOS_GIT%"
+set "ARQUIVOS_GIT="
+exit /b 0
